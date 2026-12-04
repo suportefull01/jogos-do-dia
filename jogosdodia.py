@@ -1,4 +1,4 @@
-"""Jogos do Dia V15: banners autorizados, HLS VOD + MPEG-TS.
+"""Jogos do Dia V16: banners autorizados, HLS VOD + MPEG-TS.
 Dependencias: Python 3.10+, requests, pillow e FFmpeg (libx264).
 Use a fonte e republice as imagens somente com autorizacao do fornecedor.
 """
@@ -24,7 +24,15 @@ from PIL import Image, ImageDraw, ImageOps
 
 URL = 'https://devxp.top/vu/ctvvu/api/sport.php'
 BANNER_HOST = 'banners.bytstream.live'
-HEADERS = {'User-Agent': 'JogosDoDia/15.0', 'Accept': 'text/html,application/xhtml+xml,application/json', 'Accept-Language': 'pt-BR,pt;q=0.9'}
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Linux; Android 9; G011A Build/PI; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/104.0.5112.69 Mobile Safari/537.36',
+    'X-Requested-With': 'com.ctv.vv',
+    'Upgrade-Insecure-Requests': '1',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
+    'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-User': '?1', 'Sec-Fetch-Dest': 'document',
+    'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+}
 W, H, FPS = 1280, 720, 5
 OUT = Path(os.getenv('HLS_OUTPUT_DIR') or Path(__file__).resolve().parent / 'hls_tv_brasil').resolve()
 STATE = 'programacao.json'
@@ -77,6 +85,7 @@ def placeholder(label, color):
 def download(session, url):
     # Nao segue redirecionamentos para outros servidores e nao tenta contornar bloqueios.
     with session.get(url, timeout=(10,30), stream=True, allow_redirects=False) as r:
+        log(f"Consulta de imagem ({urlparse(url).hostname}): HTTP {r.status_code}")
         r.raise_for_status()
         if r.status_code != 200 or not r.headers.get('Content-Type','').lower().startswith('image/'):
             raise ValueError('A fonte nao retornou uma imagem autorizada.')
@@ -103,8 +112,10 @@ def collect(stage, args):
         add(placeholder('Banner de teste 2', '#812e39'))
     else:
         with requests.Session() as session:
-            session.headers.update(HEADERS)
-            with session.get(URL, timeout=(10,30), allow_redirects=False) as response:
+            # Mesmos cabecalhos do script original, apenas na consulta HTML.
+            # Utilize a identificacao do aplicativo somente com autorizacao do fornecedor.
+            with session.get(URL, headers=HEADERS, timeout=(10,30), allow_redirects=False) as response:
+                log(f"Consulta da lista ({urlparse(URL).hostname}): HTTP {response.status_code}")
                 response.raise_for_status()
                 if response.status_code != 200: raise ValueError('Resposta inesperada da fonte.')
                 urls = extract(response.text)
@@ -225,7 +236,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V15: banners em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V16: banners em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -237,7 +248,7 @@ def main():
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V15 | BANNERS | HLS VOD + MPEG-TS | SEM TOKEN')
+    log('JOGOS DO DIA V16 | BANNERS | HLS VOD + MPEG-TS | SEM TOKEN')
     if a.gerar_uma_vez:
         try: report_change(refresh(a))
         except (requests.RequestException, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
