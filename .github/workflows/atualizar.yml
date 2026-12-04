@@ -1,6 +1,11 @@
 name: Atualizar Jogos do Dia
 on:
   workflow_dispatch:
+    inputs:
+      forcar:
+        description: Gerar novo video mesmo sem mudancas
+        type: boolean
+        default: false
   schedule:
     - cron: '17 * * * *'
 permissions:
@@ -13,30 +18,45 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.video.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - uses: actions/configure-pages@v5
+        id: pages
       - name: Instalar dependencias
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core
           python -m pip install pillow requests tzdata
-      - name: Gerar video
+      - name: Consultar API e gerar video somente se necessario
+        id: video
         env:
           APITO_FINAL_TOKEN: ${{ secrets.APITO_FINAL_TOKEN }}
           HLS_OUTPUT_DIR: ${{ github.workspace }}/public
+          PUBLISHED_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          FORCE_GENERATION: ${{ inputs.forcar }}
         run: |
-          python jogosdodia.py --gerar-uma-vez
+          if [ "$FORCE_GENERATION" = "true" ]; then
+            python jogosdodia.py --gerar-uma-vez --forcar-geracao
+          else
+            python jogosdodia.py --gerar-uma-vez
+          fi
+      - name: Preparar pagina
+        if: steps.video.outputs.changed == 'true'
+        run: |
           printf '%s\n' '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Jogos do Dia</title><h1>Jogos do Dia</h1><p><a href="live.m3u8">HLS (M3U8)</a> | <a href="live.ts">MPEG-TS</a></p></html>' > public/index.html
       - uses: actions/upload-pages-artifact@v4
+        if: steps.video.outputs.changed == 'true'
         with:
           path: public
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
