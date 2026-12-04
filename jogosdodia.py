@@ -2,7 +2,7 @@
 # pip install pillow requests tzdata
 # FFmpeg com libx264 deve estar instalado e no PATH.
 # python canal_tv_brasil.py
-# Versão 13: HLS VOD e MPEG-TS completo (720p/5 FPS), regenerados a cada hora.
+# Versão 14: HLS VOD + MPEG-TS; consulta horária, geração somente se houver mudança.
 # python jogosdodia.py                 -> servidor local + atualização automática
 # python jogosdodia.py --gerar-uma-vez  -> gera arquivos HLS e encerra (cron/hospedagem estática)
 # Em hospedagem: configure APITO_FINAL_TOKEN, HOST_CANAL=0.0.0.0, PORT e PUBLIC_BASE_URL.
@@ -15,7 +15,7 @@ from pathlib import Path
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from collections import defaultdict
 from urllib.parse import urlsplit, parse_qs
-import re, secrets, tempfile, sys
+import re, secrets, tempfile, sys, hashlib, json
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -250,15 +250,20 @@ def load_badge(url):
         logging.warning('Escudo indisponível (%s)',type(ex).__name__)
         return None
 
-def collect(day, payload=None):
-    if payload is None:
-        payload=query(day)
+def normalized_games(day, payload):
     games={}
     for g in normalize(payload,day):
         if g['id'] in games:
             g['channels']=list(dict.fromkeys(games[g['id']]['channels']+g['channels']))
         games[g['id']]=g
-    ordered=sorted(games.values(),key=lambda g:(g['time'],g['league'],g['home']))
+    for g in games.values():
+        g['channels']=sorted(g['channels'],key=lambda c:(c.casefold(),c))
+    return sorted(games.values(),key=lambda g:(g['time'],g['league'],g['home'],g['away'],g['id']))
+
+def collect(day, payload=None, ordered=None):
+    if payload is None:
+        payload=query(day)
+    if ordered is None: ordered=normalized_games(day,payload)
     logging.info('%s: %d partidas recebidas, %d com canais identificados',day,len(payload),len(ordered))
     with LOCK:
         previous={g['id']:g for g in STATE['games']} if STATE['day']==day else {}
@@ -277,7 +282,7 @@ def collect(day, payload=None):
         for k in ('home','away','league'):
             item[k+'_badge']=images.get(g[k+'_url']) or g.get(k+'_badge')
         enriched.append(item)
-    return enriched,0,set(games)
+    return enriched,0,{g['id'] for g in ordered}
 
 def fit(draw,text,maxwidth,size,bold=False,minimum=18):
     text=str(text)
@@ -562,17 +567,86 @@ def generate_vod(state):
     return duration
 
 
-def fetch_state(initial=None):
+# A assinatura contém somente dados exibidos (e URLs dos escudos), nunca a chave da API.
+# O horário da consulta não entra na comparação; mudanças de data sempre renovam o vídeo.
+STATE_FILE='programacao.json'
+
+def fingerprint(day, games):
+    fields=('id','home','away','league','time','status','channels','home_url','away_url','league_url')
+    content={'schema':1,'date':day.isoformat(),'slide':SLIDE,'width':W,'height':H,
+             'games':[{k:g.get(k) for k in fields} for g in games]}
+    return hashlib.sha256(json.dumps(content,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def read_signature(data):
+    value=data.get('sha256') if isinstance(data,dict) else None
+    return value if isinstance(value,str) and re.fullmatch(r'[a-f0-9]{64}',value) else None
+
+
+def local_signature():
+    try:
+        playlist=(OUT/'live.m3u8').read_text(encoding='utf-8')
+        names=[line.strip() for line in playlist.splitlines() if line.strip() and not line.startswith('#')]
+        if '#EXT-X-ENDLIST' not in playlist or not names: return None
+        if not all(re.fullmatch(r'seg_[a-f0-9]{24}_[0-9]+\.ts',n) and (OUT/n).stat().st_size>0 for n in names): return None
+        if (OUT/'live.ts').stat().st_size<=0: return None
+        return read_signature(json.loads((OUT/STATE_FILE).read_text(encoding='utf-8')))
+    except (OSError,ValueError): return None
+
+
+def published_signature():
+    base=os.getenv('PUBLISHED_BASE_URL','').strip().rstrip('/')
+    if not base: return None
+    # A URL vem da configuração do GitHub Pages, nunca da API de jogos.
+    if urlsplit(base).scheme!='https': raise RuntimeError('PUBLISHED_BASE_URL deve usar HTTPS.')
+    try:
+        response=requests.get(base+'/'+STATE_FILE,params={'v':secrets.token_hex(8)},
+                              headers={'Cache-Control':'no-cache'},timeout=(5,15))
+        if response.status_code==404: return None  # primeira publicação / migração
+        response.raise_for_status()
+        return read_signature(response.json())
+    except (requests.RequestException,ValueError):
+        # Em caso de falha temporária, gerar novamente é mais seguro do que omitir uma mudança.
+        logging.warning('Não foi possível verificar a versão publicada; será gerada uma nova versão.')
+        return None
+
+
+def write_signature(signature, day):
+    # Grava somente após os dois vídeos terem sido publicados localmente com sucesso.
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=OUT,delete=False) as f:
+        tmp=Path(f.name)
+        json.dump({'sha256':signature,'date':day.isoformat()},f)
+    try: os.replace(tmp,OUT/STATE_FILE)
+    finally: tmp.unlink(missing_ok=True)
+
+
+def refresh_if_changed(initial=None, remote=False, force=False):
     day=datetime.now(TZ).date()
-    payload=initial[1] if initial is not None and initial[0]==day else None
-    games,_,_=collect(day,payload)
-    return {'day':day,'games':games,'updated':datetime.now(TZ),'notice':''}
+    payload=initial[1] if initial is not None and initial[0]==day else query(day)
+    games=normalized_games(day,payload)
+    signature=fingerprint(day,games)
+    previous=published_signature() if remote else local_signature()
+    if not force and previous==signature:
+        logging.info('Programação sem mudanças: mantendo o vídeo anterior. FFmpeg não executado.')
+        return False
+    # Baixa escudos e inicia FFmpeg somente quando necessário.
+    games,_,_=collect(day,payload,ordered=games)
+    state={'day':day,'games':games,'updated':datetime.now(TZ),'notice':''}
+    generate_vod(state)
+    write_signature(signature,day)
+    return True
 
 
-def run(once=False):
+def report_change(changed):
+    path=os.getenv('GITHUB_OUTPUT')
+    if path:
+        with open(path,'a',encoding='utf-8') as f:
+            f.write('changed='+('true' if changed else 'false')+'\n')
+
+
+def run(once=False,force=False):
     if not FFMPEG or not (Path(FFMPEG).is_file() or shutil.which(FFMPEG)):
         raise SystemExit('FFmpeg não encontrado. Instale-o e adicione ao PATH (ou defina FFMPEG).')
-    # Em tarefas agendadas ou serviços sem terminal, falha em vez de pedir entrada.
     if not sys.stdin.isatty():
         if not API_INPUT: raise SystemExit('Configure APITO_FINAL_TOKEN ou APITO_FINAL_URL no ambiente.')
         require_token_noninteractive()
@@ -583,10 +657,14 @@ def run(once=False):
         initial=validate_startup()
     OUT.mkdir(parents=True,exist_ok=True)
     if once:
-        generate_vod(fetch_state(initial))
-        print(f'Playlist pronta: {OUT / "live.m3u8"}',flush=True)
-        print(f'TS completo pronto: {OUT / "live.ts"}',flush=True)
-        print('Publique live.ts, live.m3u8 e os segmentos da playlist na mesma pasta da hospedagem.',flush=True)
+        changed=refresh_if_changed(initial,remote=bool(os.getenv('PUBLISHED_BASE_URL')),force=force)
+        report_change(changed)
+        if changed:
+            print(f'Playlist pronta: {OUT / "live.m3u8"}',flush=True)
+            print(f'TS completo pronto: {OUT / "live.ts"}',flush=True)
+            print('Publique live.ts, live.m3u8, programacao.json e os segmentos na mesma pasta.',flush=True)
+        else:
+            print('Sem mudanças: mantenha a publicação anterior.',flush=True)
         return
     configure_public()
     server=start_http()
@@ -596,7 +674,7 @@ def run(once=False):
             started=time.monotonic()
             day=datetime.now(TZ).date()
             try:
-                generate_vod(fetch_state(initial))
+                refresh_if_changed(initial,force=force and not announced)
                 if not announced:
                     announce_links()
                     announced=True
@@ -604,9 +682,8 @@ def run(once=False):
                 logging.exception('Falha na atualização; mantendo o último vídeo publicado, se houver.')
             finally:
                 initial=None
-            # Não há FFmpeg rodando neste intervalo; apenas o servidor HTTP permanece.
             deadline=started+INTERVAL
-            logging.info('Aguardando a próxima atualização (até %d segundos).',INTERVAL)
+            logging.info('Aguardando a próxima consulta (até %d segundos).',INTERVAL)
             while time.monotonic()<deadline and datetime.now(TZ).date()==day:
                 time.sleep(min(1,max(0,deadline-time.monotonic())))
     except KeyboardInterrupt: pass
@@ -619,7 +696,7 @@ def require_token_noninteractive():
     except ValueError as ex: raise SystemExit(str(ex)) from None
 
 if __name__=='__main__':
-    print('CANAL TV BRASIL V13 | HLS VOD + MPEG-TS | 4 JOGOS POR TELA', flush=True)
+    print('CANAL TV BRASIL V14 | HLS VOD + MPEG-TS | 4 JOGOS POR TELA', flush=True)
     print('Arquivo em execucao: '+str(Path(__file__).resolve()), flush=True)
     if '--testar-porta' in sys.argv:
         OUT.mkdir(parents=True,exist_ok=True)
@@ -639,4 +716,4 @@ if __name__=='__main__':
         for g in games:
             print(f"{g['time']} | {g['home']} x {g['away']} | {g['league']} | TV: {', '.join(g['channels'])}")
         print(f'Total recebido: {len(payload)}; com canais brasileiros reconhecidos: {len(games)}')
-    else: run(once='--gerar-uma-vez' in sys.argv)
+    else: run(once='--gerar-uma-vez' in sys.argv,force='--forcar-geracao' in sys.argv)
