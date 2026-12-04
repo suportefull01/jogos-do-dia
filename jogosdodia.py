@@ -319,11 +319,11 @@ def get_logo(url):
 
 def logo(im,d,urls,logos,name,cx,cy):
     pic=next((logos.get(u) for u in urls if logos.get(u) is not None),None)
-    d.ellipse((cx-47,cy-47,cx+47,cy+47),fill='#f2f7fb',outline='#a4c7d9',width=2)
     if pic is not None:
-        p=pic.copy(); p.thumbnail((79,79),Image.Resampling.LANCZOS); im.paste(p,(cx-p.width//2,cy-p.height//2),p)
+        p=pic.copy(); p.thumbnail((92,92),Image.Resampling.LANCZOS); im.paste(p,(cx-p.width//2,cy-p.height//2),p)
     else:
-        initials=''.join(x[0].upper() for x in name.split() if x[0].isalnum())[:3]; center(d,initials,cx,cy,78,26,'#183c55')
+        initials=''.join(x[0].upper() for x in name.split() if x and x[0].isalnum())[:3]
+        center(d,initials,cx,cy,92,28,'#d7edf6',13)
 
 
 def card(im,d,g,x,y,logos):
