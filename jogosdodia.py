@@ -1,6 +1,7 @@
-"""Jogos do Dia V16: banners autorizados, HLS VOD + MPEG-TS.
-Dependencias: Python 3.10+, requests, pillow e FFmpeg (libx264).
-Use a fonte e republice as imagens somente com autorizacao do fornecedor.
+"""Jogos do Dia V19. Fontes: FutebolNaTV e 365Scores exclusivamente.
+Python 3.10+, requests, pillow, beautifulsoup4, tzdata, FFmpeg.
+Use os dados e escudos apenas se tiver autorizacao para republica-los.
+Endpoints publicos observados na captura; nao sao uma API com SLA.
 """
 import argparse
 import functools
@@ -14,114 +15,321 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import requests
-from PIL import Image, ImageDraw, ImageOps
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 
-URL = 'https://devxp.top/vu/ctvvu/api/sport.php'
-BANNER_HOST = 'banners.bytstream.live'
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Linux; Android 9; G011A Build/PI; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/104.0.5112.69 Mobile Safari/537.36',
-    'X-Requested-With': 'com.ctv.vv',
-    'Upgrade-Insecure-Requests': '1',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
-    'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate',
-    'Sec-Fetch-User': '?1', 'Sec-Fetch-Dest': 'document',
-    'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-}
 W, H, FPS = 1280, 720, 5
+TZ = ZoneInfo('America/Sao_Paulo')
 OUT = Path(os.getenv('HLS_OUTPUT_DIR') or Path(__file__).resolve().parent / 'hls_tv_brasil').resolve()
 STATE = 'programacao.json'
 SEG_RE = re.compile(r'seg_[a-f0-9]{24}_[0-9]+\.ts')
+TV_URL = 'https://www.futebolnatv.com.br/jogos-hoje'
+SCORES_URL = 'https://webws.365scores.com/web/games/allscores/'
+HEADERS = {'User-Agent':'JogosDoDia/18.0', 'Accept-Language':'pt-BR,pt;q=0.9'}
+IMAGE_HOSTS = {'static.futebolnatv.com.br','imagecache.365scores.com'}
 
 
-def log(msg):
-    print(msg, flush=True)
+def log(msg): print(msg, flush=True)
 
 
 def find_ffmpeg():
-    for name in ('ffmpeg.exe', 'ffmpeg'):
+    for name in ('ffmpeg.exe','ffmpeg'):
         p = Path(__file__).resolve().parent / name
         if p.is_file(): return str(p)
     result = shutil.which('ffmpeg')
-    if not result: raise RuntimeError('FFmpeg nao encontrado. Instale-o ou coloque-o ao lado do script.')
+    if not result: raise RuntimeError('FFmpeg nao encontrado.')
     return result
 
 
-def extract(html):
-    m = re.search(r'\bconst\s+banners\s*=\s*', html)
-    if not m: raise ValueError('Array banners nao encontrado na fonte.')
-    data, _ = json.JSONDecoder().raw_decode(html[m.end():].lstrip())
-    if not isinstance(data, list): raise ValueError('Lista de banners invalida.')
-    urls = []
-    for item in data:
-        u = item.get('AdUrl') if isinstance(item, dict) else None
-        if not isinstance(u, str): continue
-        p = urlparse(u)
-        if p.scheme == 'https' and p.hostname == BANNER_HOST and not p.username and not p.password and p.port in (None, 443):
-            urls.append(u)
-    if not urls: raise ValueError('Nenhum banner encontrado; mantendo a ultima publicacao.')
-    if len(urls) > 100: raise ValueError('A fonte excedeu o limite de 100 banners por video.')
-    return tuple(urls)
+def clean(s): return ' '.join(str(s or '').split())
 
 
-def frame(image):
-    image = ImageOps.contain(ImageOps.exif_transpose(image).convert('RGB'), (W, H), Image.Resampling.LANCZOS)
-    canvas = Image.new('RGB', (W, H), 'black')
-    canvas.paste(image, ((W-image.width)//2, (H-image.height)//2))
-    return canvas
+def key(s):
+    s = unicodedata.normalize('NFKD', clean(s).casefold())
+    return ' '.join(re.findall(r'[a-z0-9]+',''.join(c for c in s if not unicodedata.combining(c))))
+
+# Equivalencias especificas verificadas nas duas capturas; nao remove categorias
+# de base, feminino ou numeros, nem junta times por similaridade vaga.
+TEAM_ALIASES = {key(a):key(b) for a,b in [('Bayern de Munique','Bayern'),('AS Roma','Roma'),('West Ham United','West Ham'),('CS Maritimo','Maritimo'),('Palmeiras Junior','Palmeiras Sub-20'),('Atletico-MG Junior','Atletico-MG Sub-20')]}
+LEAGUE_ALIASES = {key(a):b for a,b in [('Campeonato Alemao','Campeonato Alemão'),('Campeonato Frances','Campeonato Francês'),('Campeonato Portugues','Campeonato Português'),('Campeonato Espanhol','Campeonato Espanhol'),('Campeonato Italiano','Campeonato Italiano'),('Campeonato Peruano','Campeonato Peruano'),('Copa da Inglaterra','Copa da Inglaterra'),('Copa do Brasil Sub-20','Copa do Brasil Sub-20'),('Amistoso Feminino','Amistoso Feminino')]}
 
 
-def placeholder(label, color):
-    im = Image.new('RGB', (W,H), color)
-    ImageDraw.Draw(im).text((W//2, H//2), label, fill='white', anchor='mm')
+def team_key(s):
+    k=key(s); return TEAM_ALIASES.get(k,k)
+
+
+def league_name(s):
+    s=clean(s)
+    # Fase/rodada nao cria outro campeonato.
+    s=re.split(r'\s+[-–—]\s+(?:rodada|(?:primeira|segunda|terceira) rodada|final|semifinal|quartas|oitavas|fase|playoffs)\b',s,flags=re.I)[0]
+    return LEAGUE_ALIASES.get(key(s),s or 'Futebol')
+
+
+def channel_key(s):
+    k=key(s)
+    k=k.replace('ppv onefootball','onefootball')
+    if k=='disney': return 'disney+'
+    if k=='amazon prime video': return 'prime video'
+    if k in ('youtube canal gol br','youtube canal golbrasil'): return 'youtube canal golbrasil'
+    return k
+
+
+def channels(items):
+    result={}
+    for s in items:
+        s=clean(s)
+        if not s or key(s) in ('a confirmar','sem transmissao','nao informado','nenhum','a definir'): continue
+        result.setdefault(channel_key(s),s)
+    return [result[k] for k in sorted(result)]
+
+
+def image_url(u):
+    if not isinstance(u,str): return ''
+    p=urlparse(u)
+    return u if p.scheme=='https' and p.hostname in IMAGE_HOSTS and not p.username and not p.password and p.port in (None,443) else ''
+
+
+def crest365(t):
+    try: ident=int(t['id']); version=int(t.get('imageVersion',1))
+    except (KeyError, TypeError, ValueError): return ''
+    if ident<=0 or version<0: return ''
+    return f'https://imagecache.365scores.com/image/upload/f_png,w_82,h_82,c_limit,q_auto:eco,dpr_2,d_Competitors:default1.png/v{version}/Competitors/{ident}'
+
+
+def parse_tv(html, day):
+    soup=BeautifulSoup(html,'html.parser'); nodes=soup.select('article.match'); out=[]
+    if not nodes:
+        # Ausencia de artigos pode significar site alterado ou bloqueio. Nao publica vazio por engano.
+        raise ValueError('Nenhum article.match encontrado; pagina vazia ou estrutura alterada.')
+    for node in nodes:
+        teams=node.select('.m-team'); league=node.select_one('.m-head b') or node.select_one('.m-head p')
+        if len(teams)!=2 or not league: continue
+        try: start=datetime.fromtimestamp(int(node['data-ts']),TZ)
+        except (KeyError, ValueError, TypeError, OSError, OverflowError): continue
+        if start.date()!=day: continue
+        names=[]; images=[]
+        for team in teams:
+            name=team.select_one('.m-name'); img=team.select_one('img.m-crest')
+            names.append(clean(name.get_text(' ',strip=True)) if name else '')
+            images.append(image_url(urljoin(TV_URL,img.get('src',''))) if img else '')
+        tv=channels([x.get_text(' ',strip=True) for x in node.select('.m-channels span')])
+        if not all(names) or not tv: continue
+        out.append(dict(home=names[0],away=names[1],league=league_name(league.get_text(' ',strip=True)),time=start.strftime('%H:%M'),channels=tv,home_images=[images[0]] if images[0] else [],away_images=[images[1]] if images[1] else [],source='FutebolNaTV'))
+    if not out: raise ValueError('Nenhum jogo valido para o dia solicitado na pagina.')
+    return out
+
+
+def parse_365(data, day):
+    if not isinstance(data,dict) or not isinstance(data.get('games'),list): raise ValueError('JSON sem lista games.')
+    out=[]
+    for g in data['games']:
+        if not isinstance(g,dict) or g.get('sportId')!=1: continue
+        h=g.get('homeCompetitor') or {}; a=g.get('awayCompetitor') or {}
+        if not isinstance(h,dict) or not isinstance(a,dict): continue
+        try: start=datetime.fromisoformat(g['startTime'].replace('Z','+00:00')); start=start.astimezone(TZ) if start.tzinfo else start.replace(tzinfo=TZ)
+        except (KeyError,AttributeError,TypeError,ValueError): continue
+        if start.date()!=day: continue
+        names=[clean(h.get('name')),clean(a.get('name'))]
+        tv=channels(re.split(r'\s*/\s*',clean(g.get('tvNetworkName'))))
+        if not all(names) or not tv: continue
+        out.append(dict(home=names[0],away=names[1],league=league_name(g.get('competitionDisplayName')),time=start.strftime('%H:%M'),channels=tv,home_images=[u for u in [crest365(h)] if u],away_images=[u for u in [crest365(a)] if u],source='365Scores'))
+    return out
+
+
+def get_source(name, day):
+    with requests.Session() as s:
+        if name=='FutebolNaTV':
+            r=s.get(TV_URL,headers={**HEADERS,'Accept':'text/html,application/xhtml+xml'},timeout=(8,25),allow_redirects=False)
+        else:
+            d=day.strftime('%d/%m/%Y')
+            params={'appTypeId':5,'langId':31,'timezoneName':'America/Sao_Paulo','userCountryId':21,'startDate':d,'endDate':d,'withTop':'true','onlyOnTv':'true'}
+            r=s.get(SCORES_URL,params=params,headers={**HEADERS,'Accept':'application/json'},timeout=(8,25),allow_redirects=False)
+        log(f'{name}: HTTP {r.status_code}')
+        r.raise_for_status()
+        if r.status_code!=200: raise ValueError('Resposta inesperada; nao seguindo redirecionamento.')
+        return parse_tv(r.text,day) if name=='FutebolNaTV' else parse_365(r.json(),day)
+
+
+def merge(*groups):
+    games=[]
+    for rows in groups:
+        for raw in rows:
+            g={**raw,'channels':list(raw['channels']),'home_images':list(raw['home_images']),'away_images':list(raw['away_images'])}
+            candidates=[p for p in games if team_key(p['home'])==team_key(g['home']) and team_key(p['away'])==team_key(g['away']) and key(p['league'])==key(g['league'])]
+            # Se os horarios divergirem, so junta quando houver um unico candidato
+            # vindo da outra fonte; o horario da fonte principal tem prioridade.
+            exact=[p for p in candidates if p['time']==g['time']]
+            other=[p for p in candidates if g['source'] not in p['sources']]
+            p=exact[0] if len(exact)==1 else other[0] if len(other)==1 else None
+            if p is None:
+                g['sources']=[g.pop('source')]; games.append(g); continue
+            if p['time']!=g['time']: log(f'Horario divergente: {p["home"]} x {p["away"]}; mantendo {p["time"]} da primeira fonte.')
+            p['channels']=channels(p['channels']+g['channels'])
+            for side in ('home','away'):
+                p[side+'_images']=list(dict.fromkeys(p[side+'_images']+g[side+'_images']))
+            p['sources']=sorted(set(p['sources']+[g['source']]))
+    return sorted(games,key=lambda g:(key(g['league']),g['time'],key(g['home']),key(g['away'])))
+
+
+def fetch_games(day):
+    groups=[]; ok=[]
+    for name in ('FutebolNaTV','365Scores'):
+        try:
+            rows=get_source(name,day); groups.append(rows); ok.append(name); log(f'{name}: {len(rows)} jogos validos.')
+        except (requests.RequestException,ValueError,OSError) as e:
+            log(f'{name} indisponivel: {type(e).__name__}; utilizando a outra fonte se disponivel.')
+    if not ok: raise RuntimeError('As duas fontes falharam. Mantendo a publicacao anterior.')
+    games=merge(*groups)
+    if not games and len(ok)<2: raise RuntimeError('Fonte restante vazia; mantendo a publicacao anterior por seguranca.')
+    if len(games)>300: raise ValueError('Mais de 300 jogos; verificacao necessaria.')
+    log(f'Programacao combinada: {len(games)} jogos; fontes: {", ".join(ok)}')
+    return games
+
+
+@functools.lru_cache(maxsize=32)
+def font(size,bold=False):
+    names=['DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf',str(Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/('arialbd.ttf' if bold else 'arial.ttf'))]
+    for n in names:
+        try: return ImageFont.truetype(n,size)
+        except OSError: pass
+    return ImageFont.load_default()
+
+
+def fit(d,s,width,size,min_size=13,bold=True):
+    for n in range(size,min_size-1,-1):
+        f=font(n,bold)
+        if d.textlength(s,font=f)<=width: return s,f
+    f=font(min_size,bold)
+    while s and d.textlength(s+'…',font=f)>width: s=s[:-1]
+    return s+'…',f
+
+
+def center(d,s,x,y,width,size,color='white',minimum=13):
+    s,f=fit(d,s,width,size,minimum); d.text((x,y),s,font=f,fill=color,anchor='mm')
+
+
+@functools.lru_cache(maxsize=1)
+def background():
+    im=Image.new('RGB',(W,H)); d=ImageDraw.Draw(im)
+    for y in range(H):
+        t=y/H; d.line((0,y,W,y),fill=(int(8+8*t),int(18+15*t),int(32+16*t)))
+    glow=Image.new('RGB',(W,H)); gd=ImageDraw.Draw(glow)
+    gd.ellipse((-260,-240,590,480),fill=(8,51,74)); gd.ellipse((800,180,1500,900),fill=(5,51,41))
+    from PIL import ImageChops
+    im=ImageChops.add(im,glow.filter(ImageFilter.GaussianBlur(100)))
+    d=ImageDraw.Draw(im)
+    for x in range(-600,1500,160): d.line((x,720,x+720,0),fill='#193449',width=1)
     return im
 
 
-def download(session, url):
-    # Nao segue redirecionamentos para outros servidores e nao tenta contornar bloqueios.
-    with session.get(url, timeout=(10,30), stream=True, allow_redirects=False) as r:
-        log(f"Consulta de imagem ({urlparse(url).hostname}): HTTP {r.status_code}")
-        r.raise_for_status()
-        if r.status_code != 200 or not r.headers.get('Content-Type','').lower().startswith('image/'):
-            raise ValueError('A fonte nao retornou uma imagem autorizada.')
-        data = bytearray()
-        for chunk in r.iter_content(65536):
-            data.extend(chunk)
-            if len(data) > 30*1024*1024: raise ValueError('Imagem excede 30 MB.')
-    with Image.open(BytesIO(data)) as im:
-        return frame(im)
+def get_logo(url):
+    if not image_url(url): return None
+    try:
+        with requests.get(url,headers={**HEADERS,'Accept':'image/png,image/*;q=0.8'},timeout=(5,12),stream=True,allow_redirects=False) as r:
+            if r.status_code!=200 or not r.headers.get('Content-Type','').lower().startswith('image/'): return None
+            data=bytearray()
+            for chunk in r.iter_content(65536):
+                data.extend(chunk)
+                if len(data)>3_000_000: return None
+        with Image.open(BytesIO(data)) as img:
+            if img.width*img.height>4_000_000: return None
+            im=ImageOps.exif_transpose(img).convert('RGBA'); im.thumbnail((110,110),Image.Resampling.LANCZOS); return im
+    except (requests.RequestException,OSError,ValueError): return None
 
 
-def collect(stage, args):
-    digest = hashlib.sha256()
-    digest.update(json.dumps({'schema':'banners-v15','w':W,'h':H,'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
-    paths = []
-    def add(im):
-        # Compara os pixels realmente exibidos, inclusive quando a URL nao mudou.
-        digest.update(im.tobytes())
-        path = stage / f'frame_{len(paths):03d}.png'
-        im.save(path, format='PNG', compress_level=1)
-        paths.append(path)
-    if args.demo:
-        add(placeholder('Banner de teste 1', '#274b77'))
-        add(placeholder('Banner de teste 2', '#812e39'))
+def logo(im,d,urls,logos,name,cx,cy):
+    pic=next((logos.get(u) for u in urls if logos.get(u) is not None),None)
+    d.ellipse((cx-47,cy-47,cx+47,cy+47),fill='#f2f7fb',outline='#a4c7d9',width=2)
+    if pic is not None:
+        p=pic.copy(); p.thumbnail((79,79),Image.Resampling.LANCZOS); im.paste(p,(cx-p.width//2,cy-p.height//2),p)
     else:
-        with requests.Session() as session:
-            # Mesmos cabecalhos do script original, apenas na consulta HTML.
-            # Utilize a identificacao do aplicativo somente com autorizacao do fornecedor.
-            with session.get(URL, headers=HEADERS, timeout=(10,30), allow_redirects=False) as response:
-                log(f"Consulta da lista ({urlparse(URL).hostname}): HTTP {response.status_code}")
-                response.raise_for_status()
-                if response.status_code != 200: raise ValueError('Resposta inesperada da fonte.')
-                urls = extract(response.text)
-            for url in urls: add(download(session,url))
-    log(f'{len(paths)} banner(s) consultado(s).')
-    return paths, digest.hexdigest()
+        initials=''.join(x[0].upper() for x in name.split() if x[0].isalnum())[:3]; center(d,initials,cx,cy,78,26,'#183c55')
+
+
+def card(im,d,g,x,y,logos):
+    w,h=580,230
+    d.rounded_rectangle((x+3,y+5,x+w+3,y+h+5),radius=20,fill='#08111c')
+    d.rounded_rectangle((x,y,x+w,y+h),radius=20,fill='#142f43',outline='#32586a',width=2)
+    d.rounded_rectangle((x+10,y+10,x+w-10,y+38),radius=9,fill='#1c3d50')
+    center(d,g['league'].upper(),x+w//2,y+24,w-44,17,'#b8e3ef')
+    for side,cx in [('home',x+128),('away',x+w-128)]:
+        logo(im,d,g[side+'_images'],logos,g[side],cx,y+90)
+        center(d,g[side],cx,y+151,240,23,'white',13)
+    center(d,'×',x+w//2,y+76,80,24,'#9fb9ca')
+    center(d,g['time'],x+w//2,y+112,112,33,'#73f2bf')
+    d.rounded_rectangle((x+12,y+171,x+w-12,y+218),radius=11,fill='#091d2c')
+    # Divide canais em duas linhas quando necessario; nao separa o nome no meio.
+    text=' / '.join(g['channels']); f=font(19,True)
+    if d.textlength(text,font=f)<=w-38: center(d,text,x+w//2,y+195,w-38,19,'#a4e9fa')
+    else:
+        options=[(' / '.join(g['channels'][:i]),' / '.join(g['channels'][i:])) for i in range(1,len(g['channels']))]
+        if options:
+            a,b=min(options,key=lambda p:max(d.textlength(p[0],font=f),d.textlength(p[1],font=f)))
+            center(d,a,x+w//2,y+185,w-38,16,'#a4e9fa',11); center(d,b,x+w//2,y+204,w-38,16,'#a4e9fa',11)
+        else: center(d,text,x+w//2,y+195,w-38,19,'#a4e9fa',11)
+
+
+def pages_for(games):
+    groups=defaultdict(list)
+    for g in games: groups[key(g['league'])].append(g)
+    pages=[]
+    for group in groups.values():
+        group.sort(key=lambda g:(g['time'],key(g['home'])))
+        for i in range(0,len(group),4): pages.append((group[0]['league'],group[i:i+4],i//4+1,(len(group)+3)//4))
+    return pages or [('Programação',[],1,1)]
+
+
+def render(day,page,index,total,logos):
+    league,rows,lp,lt=page; im=background().copy(); d=ImageDraw.Draw(im)
+    d.rectangle((0,0,W,6),fill='#6deeb5')
+    d.text((44,25),'JOGOS DO DIA',font=font(43,True),fill='white')
+    d.text((47,78),'FUTEBOL  •  GUIA DE TRANSMISSÕES',font=font(18,True),fill='#9cc3d3')
+    d.text((1236,35),day.strftime('%d/%m/%Y'),font=font(27,True),fill='#e5f6fa',anchor='ra')
+    d.text((1236,75),'HORÁRIO DE BRASÍLIA',font=font(16,True),fill='#9cc3d3',anchor='ra')
+    d.rounded_rectangle((44,112,1236,158),radius=12,fill='#1a4554')
+    t,f=fit(d,league.upper(),1000,26); d.text((62,135),t,font=f,fill='#d9fff2',anchor='lm')
+    d.text((1218,135),f'{lp}/{lt}',font=font(19,True),fill='#b2e4dc',anchor='rm')
+    for i,g in enumerate(rows):
+        if len(rows)==1: x,y=350,300
+        elif len(rows)==2: x,y=46+(i%2)*608,300
+        elif len(rows)==3 and i==2: x,y=350,416
+        else: x,y=46+(i%2)*608,174+(i//2)*242
+        card(im,d,g,x,y,logos)
+    if not rows: center(d,'SEM JOGOS COM TRANSMISSÃO INFORMADA',640,380,1150,34,'#cdebf1')
+    d.text((1234,672),f'{index:02d} / {total:02d}',font=font(19,True),fill='#a8e5d7',anchor='ra')
+    d.rounded_rectangle((46,700,1234,707),radius=3,fill='#264659')
+    d.rounded_rectangle((46,700,46+max(6,int(1188*index/total)),707),radius=3,fill='#6deeb5')
+    return im
+
+
+def demo_games():
+    out=[]
+    for league,home,away,hour in [('Campeonato Exemplo A','Equipe Azul','Equipe Verde','16:30'),('Campeonato Exemplo A','Equipe Norte','Equipe Sul','19:00'),('Campeonato Exemplo B','Equipe Leste','Equipe Oeste','20:00')]:
+        out.append(dict(home=home,away=away,league=league,time=hour,channels=['Canal de teste','Streaming de teste'],home_images=[],away_images=[],sources=['demo']))
+    return out
+
+
+def collect(stage,args):
+    day=datetime.now(TZ).date(); games=demo_games() if args.demo else fetch_games(day)
+    urls=sorted({u for g in games for side in ('home','away') for u in g[side+'_images']})
+    with ThreadPoolExecutor(max_workers=6) as pool: logos=dict(zip(urls,pool.map(get_logo,urls)))
+    pages=pages_for(games); paths=[]; digest=hashlib.sha256()
+    digest.update(json.dumps({'schema':'v19','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
+    for i,page in enumerate(pages,1):
+        im=render(day,page,i,len(pages),logos); digest.update(im.tobytes())
+        p=stage/f'frame_{i:03d}.png'; im.save(p,compress_level=1); paths.append(p)
+    return paths,digest.hexdigest()
 
 
 def read_signature(data):
@@ -195,15 +403,15 @@ def generate(ffmpeg, stage, paths, args):
 def refresh(args):
     OUT.mkdir(parents=True,exist_ok=True)
     # Pasta temporaria no mesmo volume, mas fora do diretorio publico.
-    with tempfile.TemporaryDirectory(prefix='.banners_',dir=OUT.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix='.jogos_',dir=OUT.parent) as tmp:
         stage=Path(tmp)
         paths, signature=collect(stage,args)
         previous=published_signature() if args.gerar_uma_vez else local_signature()
         if not args.forcar_geracao and previous==signature:
-            log('Banners sem mudancas. Mantendo o video anterior; FFmpeg nao executado.')
+            log('Programacao sem mudancas. Mantendo o video anterior; FFmpeg nao executado.')
             return False
         names,duration=generate(find_ffmpeg(),stage,paths,args)
-        (stage/STATE).write_text(json.dumps({'sha256':signature,'banners':len(paths),'duration':duration}),encoding='utf-8')
+        (stage/STATE).write_text(json.dumps({'sha256':signature,'telas':len(paths),'duration':duration}),encoding='utf-8')
         for name in names: os.replace(stage/name,OUT/name)
         os.replace(stage/'live.ts',OUT/'live.ts')
         os.replace(stage/'live.m3u8',OUT/'live.m3u8')
@@ -236,7 +444,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V16: banners em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V19: jogos por campeonato em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -248,7 +456,7 @@ def main():
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V16 | BANNERS | HLS VOD + MPEG-TS | SEM TOKEN')
+    log('JOGOS DO DIA V19 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | SEM TOKEN')
     if a.gerar_uma_vez:
         try: report_change(refresh(a))
         except (requests.RequestException, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
