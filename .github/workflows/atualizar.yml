@@ -31,12 +31,11 @@ jobs:
       - name: Instalar dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
-          python -m pip install pillow requests tzdata
-      - name: Consultar API e gerar video somente se necessario
+          sudo apt-get install -y ffmpeg
+          python -m pip install pillow requests
+      - name: Consultar banners e gerar video somente se necessario
         id: video
         env:
-          APITO_FINAL_TOKEN: ${{ secrets.APITO_FINAL_TOKEN }}
           HLS_OUTPUT_DIR: ${{ github.workspace }}/public
           PUBLISHED_BASE_URL: ${{ steps.pages.outputs.base_url }}
           FORCE_GENERATION: ${{ inputs.forcar }}
