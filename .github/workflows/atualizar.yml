@@ -1,0 +1,47 @@
+name: Atualizar Jogos do Dia
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/configure-pages@v5
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          python -m pip install pillow requests tzdata
+      - name: Gerar video
+        env:
+          APITO_FINAL_TOKEN: ${{ secrets.APITO_FINAL_TOKEN }}
+          HLS_OUTPUT_DIR: ${{ github.workspace }}/public
+        run: |
+          python jogosdodia.py --gerar-uma-vez
+          printf '%s\n' '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Jogos do Dia</title><h1>Jogos do Dia</h1><p><a href="live.m3u8">HLS (M3U8)</a> | <a href="live.ts">MPEG-TS</a></p></html>' > public/index.html
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publicar
+        id: deployment
+        uses: actions/deploy-pages@v4
