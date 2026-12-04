@@ -32,8 +32,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          python -m pip install pillow requests
-      - name: Consultar banners e gerar video somente se necessario
+          python -m pip install pillow requests beautifulsoup4 tzdata
+      - name: Consultar duas fontes e gerar video se necessario
         id: video
         env:
           HLS_OUTPUT_DIR: ${{ github.workspace }}/public
