@@ -1,4 +1,4 @@
-"""Jogos do Dia V20. Fontes: FutebolNaTV e 365Scores exclusivamente.
+"""Jogos do Dia V22. Fontes: FutebolNaTV e 365Scores exclusivamente.
 Python 3.10+, requests, pillow, beautifulsoup4, tzdata, FFmpeg.
 Use os dados e escudos apenas se tiver autorizacao para republica-los.
 Endpoints publicos observados na captura; nao sao uma API com SLA.
@@ -7,6 +7,10 @@ import argparse
 import functools
 import hashlib
 import json
+import math
+import sys
+import wave
+from array import array
 import os
 import re
 import secrets
@@ -390,7 +394,7 @@ def collect(stage,args):
     urls=sorted({u for g in games for side in ('home','away') for u in g[side+'_images']})
     with ThreadPoolExecutor(max_workers=6) as pool: logos=dict(zip(urls,pool.map(get_logo,urls)))
     pages=pages_for(games); paths=[]; digest=hashlib.sha256()
-    digest.update(json.dumps({'schema':'v20','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
+    digest.update(json.dumps({'schema':'v22-musica-original-1','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
     for i,page in enumerate(pages,1):
         im=render(day,page,i,len(pages),logos); digest.update(im.tobytes())
         p=stage/f'frame_{i:03d}.png'; im.save(p,compress_level=1); paths.append(p)
@@ -433,17 +437,86 @@ def published_signature():
         return None
 
 
+def create_music(path, seconds):
+    """Trilha instrumental original ciclica, gerada localmente, sem arquivos externos.
+    Quatro compassos por tela (80 BPM com 12 segundos), PCM stereo 48 kHz.
+    As caudas das notas atravessam a fronteira do ciclo por indices circulares.
+    """
+    rate = 48000
+    n = int(seconds * rate)
+    beat = seconds / 16.0
+    left = array('f', [0.0]) * n
+    right = array('f', [0.0]) * n
+    tau = 2 * math.pi
+    sin, exp = math.sin, math.exp
+
+    def note(midi, start, length, gain, pan=0.0, kind='pad'):
+        f = 440.0 * 2 ** ((midi - 69) / 12.0)
+        count = max(2, round(length * rate))
+        offset = round(start * rate)
+        attack = min(0.16 if kind == 'pad' else 0.026, length * 0.22)
+        release = min(0.35 if kind == 'pad' else 0.16, length * 0.35)
+        lg = gain * math.sqrt((1-pan)/2)
+        rg = gain * math.sqrt((1+pan)/2)
+        w = tau*f/rate
+        for i in range(count):
+            t = i/rate
+            a = min(1.0, t/attack, max(0.0, (count-1-i)/(rate*release)))
+            env = a*a*(3-2*a)
+            x = w*i
+            if kind == 'pad':
+                v = (sin(x)+0.17*sin(2*x)+0.045*sin(3*x))*env
+            elif kind == 'bass':
+                v = (sin(x)+0.10*sin(2*x))*env*exp(-1.1*t)
+            else:
+                v = (sin(x)+0.22*sin(2*x)*exp(-5*t)+0.07*sin(3*x)*exp(-8*t))*env*exp(-2.8*t)
+            j = (offset+i) % n
+            left[j] += v*lg
+            right[j] += v*rg
+
+    # Harmonia e frase instrumental originais, sem reproduzir nenhuma faixa existente.
+    chords = [(50,57,61,66), (45,57,59,64), (47,54,62,66), (43,55,57,62)]
+    melody = [(69,66,64,69),(71,69,64,66),(66,69,74,71),(69,67,62,64)]
+    for bar, chord in enumerate(chords):
+        start = bar*4*beat
+        for k, midi in enumerate(chord[1:]):
+            note(midi, start-0.12*beat, 4.24*beat, 0.065, (-0.55,0.15,0.55)[k])
+        for b in (0,2):
+            note(chord[0]-12, start+b*beat, 1.65*beat, 0.12, kind='bass')
+        for k, b in enumerate((0.5,1.5,2.75,3.5)):
+            note(melody[bar][k], start+b*beat, 1.0*beat, 0.055, (-0.28,0.28)[k%2], 'pluck')
+        # Pulso suave e grave, sem caixa ou pratos agressivos.
+        for b in (0,2):
+            note(37, start+b*beat, 0.32*beat, 0.025, kind='bass')
+
+    # Volume discreto: RMS alvo -29 dBFS e margem de pico de -18 dBFS.
+    rms = math.sqrt(sum(v*v for v in left)+sum(v*v for v in right))/math.sqrt(2*n)
+    peak = max(max(map(abs,left)),max(map(abs,right)))
+    gain = min(10**(-29/20)/max(rms,1e-12),10**(-18/20)/max(peak,1e-12))
+    pcm = array('h')
+    for l,r in zip(left,right):
+        pcm.extend((round(l*gain*32767),round(r*gain*32767)))
+    if sys.byteorder != 'little': pcm.byteswap()
+    with wave.open(str(path),'wb') as audio:
+        audio.setnchannels(2)
+        audio.setsampwidth(2)
+        audio.setframerate(rate)
+        audio.writeframes(pcm.tobytes())
+    return path
+
+
 def generate(ffmpeg, stage, paths, args):
     duration = len(paths)*args.segundos
     generation = secrets.token_hex(12)
     gop = args.segmento*FPS
     playlist = stage/'live.m3u8'
+    music = create_music(stage/'trilha_original.wav', args.segundos)
     cmd = [ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y',
            '-f','rawvideo','-pix_fmt','rgb24','-video_size',f'{W}x{H}','-framerate','1','-i','pipe:0',
-           '-f','lavfi','-i','anullsrc=channel_layout=stereo:sample_rate=48000',
+           '-stream_loop','-1','-i',str(music),
            '-map','0:v','-map','1:a','-vf',f'fps={FPS}','-c:v','libx264','-preset','veryfast','-threads','2',
            '-pix_fmt','yuv420p','-crf','23','-maxrate','500k','-bufsize','1000k',
-           '-g',str(gop),'-keyint_min',str(gop),'-sc_threshold','0','-c:a','aac','-b:a','32k',
+           '-g',str(gop),'-keyint_min',str(gop),'-sc_threshold','0','-c:a','aac','-b:a','64k','-ar','48000',
            '-t',str(duration),'-f','hls','-hls_time',str(args.segmento),'-hls_list_size','0',
            '-hls_playlist_type','vod','-hls_flags','independent_segments+temp_file',
            '-hls_segment_filename',str(stage/f'seg_{generation}_%d.ts'),str(playlist)]
@@ -509,7 +582,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V20: jogos selecionados por horario em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V22: jogos selecionados por horario em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -521,7 +594,7 @@ def main():
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V20 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | SEM TOKEN')
+    log('JOGOS DO DIA V22 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | TRILHA ORIGINAL | SEM TOKEN')
     if a.gerar_uma_vez:
         try: report_change(refresh(a))
         except (requests.RequestException, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
