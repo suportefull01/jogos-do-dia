@@ -1,4 +1,4 @@
-"""Jogos do Dia V19. Fontes: FutebolNaTV e 365Scores exclusivamente.
+"""Jogos do Dia V20. Fontes: FutebolNaTV e 365Scores exclusivamente.
 Python 3.10+, requests, pillow, beautifulsoup4, tzdata, FFmpeg.
 Use os dados e escudos apenas se tiver autorizacao para republica-los.
 Endpoints publicos observados na captura; nao sao uma API com SLA.
@@ -16,7 +16,6 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -62,7 +61,51 @@ def key(s):
 # Equivalencias especificas verificadas nas duas capturas; nao remove categorias
 # de base, feminino ou numeros, nem junta times por similaridade vaga.
 TEAM_ALIASES = {key(a):key(b) for a,b in [('Bayern de Munique','Bayern'),('AS Roma','Roma'),('West Ham United','West Ham'),('CS Maritimo','Maritimo'),('Palmeiras Junior','Palmeiras Sub-20'),('Atletico-MG Junior','Atletico-MG Sub-20')]}
-LEAGUE_ALIASES = {key(a):b for a,b in [('Campeonato Alemao','Campeonato Alemão'),('Campeonato Frances','Campeonato Francês'),('Campeonato Portugues','Campeonato Português'),('Campeonato Espanhol','Campeonato Espanhol'),('Campeonato Italiano','Campeonato Italiano'),('Campeonato Peruano','Campeonato Peruano'),('Copa da Inglaterra','Copa da Inglaterra'),('Copa do Brasil Sub-20','Copa do Brasil Sub-20'),('Amistoso Feminino','Amistoso Feminino')]}
+# Lista positiva: somente as competicoes selecionadas. Os aliases exatos
+# impedem que a segunda divisao seja confundida com a primeira.
+APPROVED_LEAGUES = {
+    'Brasileirão Série A': ['Campeonato Brasileiro','Campeonato Brasileiro Série A','Brasileirão','Brasileiro Série A','Brazil Serie A','Brazilian Serie A','Série A do Brasileirão','Brasileirão Betano','Brasileirão Série A Betano','Campeonato Brasileiro Série A Betano','Brasileiro'],
+    'Brasileirão Série B': ['Campeonato Brasileiro Série B','Brasileiro Série B','Brazil Serie B','Brazilian Serie B','Série B do Brasileirão','Brasileirão Série B Superbet','Brasileirão Série B Betnacional'],
+    'Brasileirão Série C': ['Campeonato Brasileiro Série C','Brasileiro Série C','Brazil Serie C','Brazilian Serie C','Série C do Brasileirão'],
+    'Brasileirão Série D': ['Campeonato Brasileiro Série D','Brasileiro Série D','Brazil Serie D','Brazilian Serie D','Série D do Brasileirão'],
+    'Brasileirão Feminino': ['Campeonato Brasileiro Feminino','Brasileirão Feminino Série A1','Brasileirão Feminino A1','Brasileiro Feminino A1','Brasileiro Feminino','Campeonato Brasileiro Feminino A1','Campeonato Brasileiro Feminino Série A1'],
+    'Brasileirão Feminino A2': ['Brasileiro Feminino A2','Campeonato Brasileiro Feminino A2','Brasileirão Feminino Série A2'],
+    'Brasileirão Feminino A3': ['Brasileiro Feminino A3','Campeonato Brasileiro Feminino A3','Brasileirão Feminino Série A3'],
+    'Copa do Brasil': ['Brazil Cup'],
+    'Copa do Brasil Sub-20': ['Copa do Brasil U20','Copa do Brasil Júnior','Copa do Brasil Sub 20'],
+    'Libertadores': ['Copa Libertadores','Copa Libertadores da América','CONMEBOL Libertadores'],
+    'Libertadores Feminina': ['Copa Libertadores Feminina','CONMEBOL Libertadores Feminina','Libertadores (F)','Copa Libertadores (F)'],
+    'Sul-Americana': ['Copa Sul-Americana','Copa Sudamericana','CONMEBOL Sudamericana','CONMEBOL Sul-Americana'],
+    'Champions League': ['UEFA Champions League','Liga dos Campeões','Liga dos Campeões da UEFA'],
+    'Europa League': ['UEFA Europa League','Liga Europa','Liga Europa da UEFA'],
+    'Conference League': ['UEFA Conference League','UEFA Europa Conference League','Europa Conference League','Liga Conferência','Liga Conferência da UEFA'],
+    'Premier League': ['Campeonato Inglês','English Premier League','Inglaterra Premier League','1ª Divisão Inglesa'],
+    'Campeonato Espanhol': ['La Liga','LaLiga','LaLiga EA Sports','La Liga EA Sports','1ª Divisão Espanhola','Primera División Espanha'],
+    'Campeonato Italiano': ['Serie A Italiana','Serie A Itália','Italian Serie A','Serie A Enilive','1ª Divisão Italiana'],
+    'Campeonato Alemão': ['Bundesliga','Bundesliga Alemã','1ª Divisão Alemã','German Bundesliga','Bundesliga Alemanha'],
+    'Campeonato Francês': ['Ligue 1','Ligue 1 McDonalds','Ligue 1 McDonald’s','1ª Divisão Francesa'],
+    'Campeonato Português': ['Primeira Liga','Liga Portugal','Liga Portugal Betclic','1ª Divisão Portuguesa','Liga NOS'],
+    'Copa da Inglaterra': ['FA Cup','English FA Cup'],
+    'Copa da Liga Inglesa': ['EFL Cup','Carabao Cup','League Cup Inglaterra'],
+    'Copa do Rei': ['Copa del Rey','Copa do Rei da Espanha','Copa da Espanha','Copa do Rei Espanha'],
+    'Copa da Itália': ['Coppa Italia','Coppa Itália','Copa Italiana'],
+    'Copa da Alemanha': ['DFB Pokal','DFB-Pokal','Copa Alemã'],
+    'Copa da França': ['Coupe de France','Copa Francesa'],
+    'Taça de Portugal': ['Copa de Portugal','Taça de Portugal Placard'],
+    'Taça da Liga Portuguesa': ['Taça da Liga de Portugal','Copa da Liga Portuguesa','Taça da Liga'],
+    'Copa do Mundo': ['Copa do Mundo FIFA','FIFA World Cup','Copa do Mundo Masculina','Mundial de Seleções'],
+    'Copa do Mundo Feminina': ['Copa do Mundo (F)','Copa do Mundo FIFA Feminina','FIFA Women’s World Cup','FIFA Womens World Cup'],
+    'Eurocopa': ['Euro','UEFA Euro','Campeonato Europeu de Seleções','Eurocopa UEFA'],
+    'Eurocopa Feminina': ['Eurocopa (F)','UEFA Womens Euro','UEFA Women’s Euro'],
+    'Copa América': ['Copa América CONMEBOL','CONMEBOL Copa América'],
+    'Copa América Feminina': ['Copa América (F)','CONMEBOL Copa América Feminina'],
+    'Mundial de Clubes': ['Copa do Mundo de Clubes','Copa do Mundo de Clubes FIFA','Mundial de Clubes FIFA','FIFA Club World Cup',],
+    'Copa Intercontinental de Clubes': ['Copa Intercontinental FIFA','Copa Intercontinental','FIFA Intercontinental Cup'],
+}
+# Inclui os estaduais brasileiros, com divisoes e categorias quando explicitadas.
+STATE_NAMES = ['Acreano','Alagoano','Amapaense','Amazonense','Baiano','Brasiliense','Candango','Capixaba','Carioca','Catarinense','Cearense','Gaúcho','Goiano','Maranhense','Mato-Grossense','Sul-Mato-Grossense','Mineiro','Paraense','Paraibano','Paranaense','Paulista','Pernambucano','Piauiense','Potiguar','Rondoniense','Roraimense','Sergipano','Tocantinense']
+LEAGUE_ALIASES = {key(alias):name for name,aliases in APPROVED_LEAGUES.items() for alias in [name,*aliases]}
+STATE_KEYS = sorted({key(n) for n in STATE_NAMES},key=len,reverse=True)
 
 
 def team_key(s):
@@ -73,7 +116,33 @@ def league_name(s):
     s=clean(s)
     # Fase/rodada nao cria outro campeonato.
     s=re.split(r'\s+[-–—]\s+(?:rodada|(?:primeira|segunda|terceira) rodada|final|semifinal|quartas|oitavas|fase|playoffs)\b',s,flags=re.I)[0]
-    return LEAGUE_ALIASES.get(key(s),s or 'Futebol')
+    # Aceita ano explicito sem confundir numeros de divisoes ou categorias.
+    k=re.sub(r'\s+(?:19|20)\d{2}(?:\s+(?:19|20)?\d{2})?$','',key(s))
+    return LEAGUE_ALIASES.get(k,s or 'Futebol')
+
+
+def approved_game(g):
+    k=key(league_name(g['league']))
+    if k in LEAGUE_ALIASES: return True
+    # Estaduais: nome explicito, opcionalmente com serie, categoria ou divisao.
+    state=re.sub(r'^(?:campeonato|estadual) ','',k)
+    for n in STATE_KEYS:
+        if state==n or re.fullmatch(re.escape(n)+r' (?:serie [a-d]\d?|[a-d]\d?|[1234] a? divisao|divisao (?:de acesso|especial)|segunda divisao|terceira divisao|feminino|sub ?\d{2})(?: (?:feminino|sub ?\d{2}))?',state):
+            return True
+    # Competições da seleção brasileira, inclusive amistosos e eliminatórias.
+    # Nunca decide pela nacionalidade de um clube ou pelo termo Brasil sozinho.
+    brazil=lambda name: bool(re.fullmatch(r'(?:selecao brasileira|brasil|brazil)(?: (?:f|w|feminino|feminina|masculino|olimpico|sub ?\d{2}|u\d{2}))*',key(name)))
+    if brazil(g['home']) or brazil(g['away']):
+        return bool(re.search(r'\b(?:amistosos?|eliminatorias|selecoes|nations league|liga das nacoes|torneio olimpico|olimpiadas|jogos olimpicos|sul americano|sulamericana|pre olimpico|copa do mundo|copa america|torneio internacional|finalissima|shebelieves cup|toulon)\b',k))
+    return False
+
+
+def filter_games(games):
+    result=[g for g in games if approved_game(g)]
+    excluded=sorted({g['league'] for g in games if not approved_game(g)},key=key)
+    log(f'Filtro de campeonatos: {len(result)} de {len(games)} partidas mantidas.')
+    if excluded: log('Campeonatos fora da selecao: '+', '.join(excluded))
+    return sorted(result,key=lambda g:(g['time'],key(g['league']),key(g['home']),key(g['away'])))
 
 
 def channel_key(s):
@@ -179,7 +248,7 @@ def merge(*groups):
             for side in ('home','away'):
                 p[side+'_images']=list(dict.fromkeys(p[side+'_images']+g[side+'_images']))
             p['sources']=sorted(set(p['sources']+[g['source']]))
-    return sorted(games,key=lambda g:(key(g['league']),g['time'],key(g['home']),key(g['away'])))
+    return sorted(games,key=lambda g:(g['time'],key(g['league']),key(g['home']),key(g['away'])))
 
 
 def fetch_games(day):
@@ -281,13 +350,9 @@ def card(im,d,g,x,y,logos):
 
 
 def pages_for(games):
-    groups=defaultdict(list)
-    for g in games: groups[key(g['league'])].append(g)
-    pages=[]
-    for group in groups.values():
-        group.sort(key=lambda g:(g['time'],key(g['home'])))
-        for i in range(0,len(group),4): pages.append((group[0]['league'],group[i:i+4],i//4+1,(len(group)+3)//4))
-    return pages or [('Programação',[],1,1)]
+    rows=sorted(games,key=lambda g:(g['time'],key(g['league']),key(g['home']),key(g['away'])))
+    count=(len(rows)+3)//4
+    return [('ORDEM DE HORÁRIO',rows[i:i+4],i//4+1,count) for i in range(0,len(rows),4)] or [('PROGRAMAÇÃO',[],1,1)]
 
 
 def render(day,page,index,total,logos):
@@ -301,12 +366,12 @@ def render(day,page,index,total,logos):
     t,f=fit(d,league.upper(),1000,26); d.text((62,135),t,font=f,fill='#d9fff2',anchor='lm')
     d.text((1218,135),f'{lp}/{lt}',font=font(19,True),fill='#b2e4dc',anchor='rm')
     for i,g in enumerate(rows):
-        if len(rows)==1: x,y=350,300
+        if len(rows)==1: x,y=350,294
         elif len(rows)==2: x,y=46+(i%2)*608,300
         elif len(rows)==3 and i==2: x,y=350,416
         else: x,y=46+(i%2)*608,174+(i//2)*242
         card(im,d,g,x,y,logos)
-    if not rows: center(d,'SEM JOGOS COM TRANSMISSÃO INFORMADA',640,380,1150,34,'#cdebf1')
+    if not rows: center(d,'SEM JOGOS NOS CAMPEONATOS SELECIONADOS',640,380,1150,34,'#cdebf1')
     d.text((1234,672),f'{index:02d} / {total:02d}',font=font(19,True),fill='#a8e5d7',anchor='ra')
     d.rounded_rectangle((46,700,1234,707),radius=3,fill='#264659')
     d.rounded_rectangle((46,700,46+max(6,int(1188*index/total)),707),radius=3,fill='#6deeb5')
@@ -315,17 +380,17 @@ def render(day,page,index,total,logos):
 
 def demo_games():
     out=[]
-    for league,home,away,hour in [('Campeonato Exemplo A','Equipe Azul','Equipe Verde','16:30'),('Campeonato Exemplo A','Equipe Norte','Equipe Sul','19:00'),('Campeonato Exemplo B','Equipe Leste','Equipe Oeste','20:00')]:
+    for league,home,away,hour in [('Brasileirão Série A','Equipe Azul','Equipe Verde','20:00'),('Campeonato Espanhol','Equipe Norte','Equipe Sul','16:30'),('Champions League','Equipe Leste','Equipe Oeste','19:00'),('Copa do Brasil Sub-20','Equipe Um','Equipe Dois','21:30'),('5ª Divisão Inglesa','Equipe Três','Equipe Quatro','14:00')]:
         out.append(dict(home=home,away=away,league=league,time=hour,channels=['Canal de teste','Streaming de teste'],home_images=[],away_images=[],sources=['demo']))
     return out
 
 
 def collect(stage,args):
-    day=datetime.now(TZ).date(); games=demo_games() if args.demo else fetch_games(day)
+    day=datetime.now(TZ).date(); games=filter_games(demo_games() if args.demo else fetch_games(day))
     urls=sorted({u for g in games for side in ('home','away') for u in g[side+'_images']})
     with ThreadPoolExecutor(max_workers=6) as pool: logos=dict(zip(urls,pool.map(get_logo,urls)))
     pages=pages_for(games); paths=[]; digest=hashlib.sha256()
-    digest.update(json.dumps({'schema':'v19','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
+    digest.update(json.dumps({'schema':'v20','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
     for i,page in enumerate(pages,1):
         im=render(day,page,i,len(pages),logos); digest.update(im.tobytes())
         p=stage/f'frame_{i:03d}.png'; im.save(p,compress_level=1); paths.append(p)
@@ -444,7 +509,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V19: jogos por campeonato em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V20: jogos selecionados por horario em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -456,7 +521,7 @@ def main():
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V19 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | SEM TOKEN')
+    log('JOGOS DO DIA V20 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | SEM TOKEN')
     if a.gerar_uma_vez:
         try: report_change(refresh(a))
         except (requests.RequestException, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
