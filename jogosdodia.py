@@ -1,4 +1,4 @@
-"""Jogos do Dia V22. Fontes: FutebolNaTV e 365Scores exclusivamente.
+"""Jogos do Dia V25. Fontes: FutebolNaTV e 365Scores exclusivamente.
 Python 3.10+, requests, pillow, beautifulsoup4, tzdata, FFmpeg.
 Use os dados e escudos apenas se tiver autorizacao para republica-los.
 Endpoints publicos observados na captura; nao sao uma API com SLA.
@@ -21,7 +21,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -38,6 +38,10 @@ OUT = Path(os.getenv('HLS_OUTPUT_DIR') or Path(__file__).resolve().parent / 'hls
 STATE = 'programacao.json'
 SEG_RE = re.compile(r'seg_[a-f0-9]{24}_[0-9]+\.ts')
 TV_URL = 'https://www.futebolnatv.com.br/jogos-hoje'
+TV_TOMORROW_URL = 'https://www.futebolnatv.com.br/jogos-amanha'
+CACHE = Path(os.getenv('JOGOS_CACHE_FILE') or Path(__file__).resolve().parent / '.jogos-cache' / 'agenda.json').resolve()
+PREPARED = Path(os.getenv('JOGOS_PREPARED_DIR') or CACHE.parent / 'prepared').resolve()
+SOURCES = ('FutebolNaTV','365Scores')
 SCORES_URL = 'https://webws.365scores.com/web/games/allscores/'
 HEADERS = {'User-Agent':'JogosDoDia/18.0', 'Accept-Language':'pt-BR,pt;q=0.9'}
 IMAGE_HOSTS = {'static.futebolnatv.com.br','imagecache.365scores.com'}
@@ -180,6 +184,10 @@ def crest365(t):
     return f'https://imagecache.365scores.com/image/upload/f_png,w_82,h_82,c_limit,q_auto:eco,dpr_2,d_Competitors:default1.png/v{version}/Competitors/{ident}'
 
 
+def is_cancelled(status):
+    return bool(re.search(r'\b(?:cancelad[oa]s?|cancell?ed|adiad[oa]s?|postponed|suspens[oa]s?|suspended|abandonad[oa]s?|abandoned)\b',key(status)))
+
+
 def parse_tv(html, day):
     soup=BeautifulSoup(html,'html.parser'); nodes=soup.select('article.match'); out=[]
     if not nodes:
@@ -197,15 +205,24 @@ def parse_tv(html, day):
             names.append(clean(name.get_text(' ',strip=True)) if name else '')
             images.append(image_url(urljoin(TV_URL,img.get('src',''))) if img else '')
         tv=channels([x.get_text(' ',strip=True) for x in node.select('.m-channels span')])
-        if not all(names) or not tv: continue
-        out.append(dict(home=names[0],away=names[1],league=league_name(league.get_text(' ',strip=True)),time=start.strftime('%H:%M'),channels=tv,home_images=[images[0]] if images[0] else [],away_images=[images[1]] if images[1] else [],source='FutebolNaTV'))
+        cancelled=is_cancelled(node.get('data-status',''))
+        if not all(names) or (not tv and not cancelled): continue
+        out.append(dict(home=names[0],away=names[1],league=league_name(league.get_text(' ',strip=True)),time=start.strftime('%H:%M'),channels=tv,home_images=[images[0]] if images[0] else [],away_images=[images[1]] if images[1] else [],source='FutebolNaTV',cancelled=cancelled))
     if not out: raise ValueError('Nenhum jogo valido para o dia solicitado na pagina.')
     return out
 
 
 def parse_365(data, day):
     if not isinstance(data,dict) or not isinstance(data.get('games'),list): raise ValueError('JSON sem lista games.')
-    out=[]
+    out=[]; dates=set()
+    for g in data['games']:
+        if not isinstance(g,dict): continue
+        try:
+            stamp=datetime.fromisoformat(g['startTime'].replace('Z','+00:00'))
+            dates.add((stamp.astimezone(TZ) if stamp.tzinfo else stamp.replace(tzinfo=TZ)).date())
+        except (KeyError,AttributeError,TypeError,ValueError): pass
+    if data['games'] and day not in dates:
+        raise ValueError('365Scores ainda nao retornou a data solicitada.')
     for g in data['games']:
         if not isinstance(g,dict) or g.get('sportId')!=1: continue
         h=g.get('homeCompetitor') or {}; a=g.get('awayCompetitor') or {}
@@ -215,20 +232,21 @@ def parse_365(data, day):
         if start.date()!=day: continue
         names=[clean(h.get('name')),clean(a.get('name'))]
         tv=channels(re.split(r'\s*/\s*',clean(g.get('tvNetworkName'))))
-        if not all(names) or not tv: continue
-        out.append(dict(home=names[0],away=names[1],league=league_name(g.get('competitionDisplayName')),time=start.strftime('%H:%M'),channels=tv,home_images=[u for u in [crest365(h)] if u],away_images=[u for u in [crest365(a)] if u],source='365Scores'))
+        cancelled=is_cancelled(g.get('statusText')) or is_cancelled(g.get('shortStatusText'))
+        if not all(names) or (not tv and not cancelled): continue
+        out.append(dict(home=names[0],away=names[1],league=league_name(g.get('competitionDisplayName')),time=start.strftime('%H:%M'),channels=tv,home_images=[u for u in [crest365(h)] if u],away_images=[u for u in [crest365(a)] if u],source='365Scores',cancelled=cancelled))
     return out
 
 
-def get_source(name, day):
+def get_source(name, day, tomorrow=False):
     with requests.Session() as s:
         if name=='FutebolNaTV':
-            r=s.get(TV_URL,headers={**HEADERS,'Accept':'text/html,application/xhtml+xml'},timeout=(8,25),allow_redirects=False)
+            r=s.get(TV_TOMORROW_URL if tomorrow else TV_URL,headers={**HEADERS,'Accept':'text/html,application/xhtml+xml'},timeout=(8,25),allow_redirects=False)
         else:
             d=day.strftime('%d/%m/%Y')
             params={'appTypeId':5,'langId':31,'timezoneName':'America/Sao_Paulo','userCountryId':21,'startDate':d,'endDate':d,'withTop':'true','onlyOnTv':'true'}
             r=s.get(SCORES_URL,params=params,headers={**HEADERS,'Accept':'application/json'},timeout=(8,25),allow_redirects=False)
-        log(f'{name}: HTTP {r.status_code}')
+        log(f'{name} [{day}]: HTTP {r.status_code}')
         r.raise_for_status()
         if r.status_code!=200: raise ValueError('Resposta inesperada; nao seguindo redirecionamento.')
         return parse_tv(r.text,day) if name=='FutebolNaTV' else parse_365(r.json(),day)
@@ -255,19 +273,78 @@ def merge(*groups):
     return sorted(games,key=lambda g:(g['time'],key(g['league']),key(g['home']),key(g['away'])))
 
 
-def fetch_games(day):
-    groups=[]; ok=[]
-    for name in ('FutebolNaTV','365Scores'):
-        try:
-            rows=get_source(name,day); groups.append(rows); ok.append(name); log(f'{name}: {len(rows)} jogos validos.')
-        except (requests.RequestException,ValueError,OSError) as e:
-            log(f'{name} indisponivel: {type(e).__name__}; utilizando a outra fonte se disponivel.')
-    if not ok: raise RuntimeError('As duas fontes falharam. Mantendo a publicacao anterior.')
-    games=merge(*groups)
-    if not games and len(ok)<2: raise RuntimeError('Fonte restante vazia; mantendo a publicacao anterior por seguranca.')
+def read_agenda():
+    try:
+        data=json.loads(CACHE.read_text(encoding='utf-8'))
+        return data['days'] if data.get('schema')==1 and isinstance(data.get('days'),dict) else {}
+    except (OSError,ValueError,AttributeError,KeyError): return {}
+
+
+def write_agenda(data):
+    CACHE.parent.mkdir(parents=True,exist_ok=True)
+    tmp=CACHE.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'schema':1,'days':data},ensure_ascii=False),encoding='utf-8')
+    os.replace(tmp,CACHE)
+
+
+def query_snapshot(name,day,tomorrow):
+    try:
+        rows=get_source(name,day,tomorrow)
+        if len(rows)>300: raise ValueError('Limite de jogos excedido.')
+        return rows
+    except (requests.RequestException,ValueError,OSError,TypeError) as e:
+        log(f'{name} [{day}] indisponivel: {type(e).__name__}: {e}')
+        return None
+
+
+def match_identity(g):
+    return (team_key(g['home']),team_key(g['away']),key(league_name(g['league'])))
+
+
+def combined_agenda(cache, day, fresh=()):
+    entries=cache.get(str(day),{})
+    order=sorted(SOURCES,key=lambda n:n not in fresh)
+    groups=[entries[n]['games'] for n in order if n in entries]
+    if not groups:
+        raise RuntimeError(f'Nenhuma programacao valida para {day}, nem guardada.')
+    # Cancelamento explicito confirmado hoje vence uma previa antiga. Uma
+    # previa cancelada nao vence uma partida reativada em resposta atual.
+    current_active={match_identity(g) for n in fresh if n in entries for g in entries[n]['games'] if not g.get('cancelled')}
+    cancelled={match_identity(g) for n in order if n in entries for g in entries[n]['games']
+               if g.get('cancelled') and (n in fresh or match_identity(g) not in current_active)}
+    games=merge(*[[g for g in rows if not g.get('cancelled') and match_identity(g) not in cancelled] for rows in groups])
+    if not games and len(groups)<2 and not any(groups):
+        raise RuntimeError('Fonte restante vazia; publicacao anterior preservada.')
     if len(games)>300: raise ValueError('Mais de 300 jogos; verificacao necessaria.')
-    log(f'Programacao combinada: {len(games)} jogos; fontes: {", ".join(ok)}')
+    log(f'Programacao combinada [{day}]: {len(games)} jogos; cancelamentos/adiamentos identificados: {len(cancelled)}.')
     return games
+
+
+def fetch_games(day):
+    # O cache e separado por data e fonte; nao mistura ontem com hoje.
+    # Consulta hoje e amanha em paralelo, sem depender da troca de aba do site.
+    tomorrow=day+timedelta(days=1)
+    cache=read_agenda()
+    cache={str(d): cache.get(str(d),{}) for d in (day,tomorrow)}
+    jobs=[(name,d,d==tomorrow) for d in (day,tomorrow) for name in SOURCES]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(lambda job:query_snapshot(*job),jobs))
+    fresh_today=set()
+    for (name,d,is_tomorrow),rows in zip(jobs,results):
+        old=cache[str(d)].get(name)
+        # Resposta vazia sem confirmacao suficiente nao apaga uma agenda conhecida.
+        # Se houver jogos validos na resposta, substitui a lista inteira (inclusive remocoes).
+        if rows is not None and (rows or not (old and old.get('games'))):
+            kind='previa' if is_tomorrow else 'hoje'
+            if not old or old.get('games')!=rows or old.get('kind')!=kind:
+                cache[str(d)][name]={'games':rows,'kind':kind,'saved_at':datetime.now(TZ).isoformat()}
+            if not is_tomorrow: fresh_today.add(name)
+            log(f'{name} [{d}]: {len(rows)} jogos guardados ({"amanha" if is_tomorrow else "hoje"}).')
+        elif old is not None:
+            log(f'{name} [{d}]: mantendo {len(old["games"])} jogos guardados ({old["kind"]}).')
+    # Salva mesmo quando o video nao muda, ou quando nao ha dados para hoje.
+    write_agenda(cache)
+    return combined_agenda(cache,day,fresh_today)
 
 
 @functools.lru_cache(maxsize=32)
@@ -389,16 +466,18 @@ def demo_games():
     return out
 
 
-def collect(stage,args):
-    day=datetime.now(TZ).date(); games=filter_games(demo_games() if args.demo else fetch_games(day))
+def collect(stage,args,day=None,games=None):
+    day=day or datetime.now(TZ).date()
+    if games is None: games=demo_games() if args.demo else fetch_games(day)
+    games=filter_games(games)
     urls=sorted({u for g in games for side in ('home','away') for u in g[side+'_images']})
     with ThreadPoolExecutor(max_workers=6) as pool: logos=dict(zip(urls,pool.map(get_logo,urls)))
     pages=pages_for(games); paths=[]; digest=hashlib.sha256()
-    digest.update(json.dumps({'schema':'v22-musica-original-1','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
+    digest.update(json.dumps({'schema':'v25-agenda-virada-1','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
     for i,page in enumerate(pages,1):
         im=render(day,page,i,len(pages),logos); digest.update(im.tobytes())
         p=stage/f'frame_{i:03d}.png'; im.save(p,compress_level=1); paths.append(p)
-    return paths,digest.hexdigest()
+    return paths,digest.hexdigest(),day
 
 
 def read_signature(data):
@@ -423,18 +502,79 @@ def local_signature():
     except (OSError, ValueError): return None
 
 
-def published_signature():
+def published_metadata():
     base = os.getenv('PUBLISHED_BASE_URL','').strip().rstrip('/')
-    if not base: return local_signature()
+    if not base:
+        try: return json.loads((OUT/STATE).read_text(encoding='utf-8')) if local_signature() else {}
+        except (OSError,ValueError): return {}
     if urlparse(base).scheme != 'https': raise ValueError('PUBLISHED_BASE_URL deve usar HTTPS.')
     try:
         with requests.get(base+'/'+STATE, params={'v':secrets.token_hex(8)}, headers={'Cache-Control':'no-cache'}, timeout=(5,15)) as r:
-            if r.status_code == 404: return None
+            if r.status_code == 404: return {}
             r.raise_for_status()
-            return read_signature(r.json())
+            data=r.json()
+            if not isinstance(data,dict) or not read_signature(data): return None
+            return data
     except (requests.RequestException, ValueError):
-        log('Nao foi possivel consultar a assinatura publicada; gerando nova versao.')
+        log('Nao foi possivel consultar a publicacao; consultando fontes normalmente.')
         return None
+
+
+def prepared_metadata(day,args):
+    try:
+        meta=json.loads((PREPARED/STATE).read_text(encoding='utf-8'))
+        if (meta.get('date')!=str(day) or meta.get('settings')!=video_settings(args) or not read_signature(meta)):
+            return None
+        names=segments((PREPARED/'live.m3u8').read_text(encoding='utf-8'))
+        if not all((PREPARED/n).is_file() and (PREPARED/n).stat().st_size>0 for n in [*names,'live.ts']): return None
+        return meta
+    except (OSError,ValueError,AttributeError,TypeError): return None
+
+
+def video_settings(args):
+    return {'schema':'v25','seconds':args.segundos,'segment':args.segmento,'fps':FPS,'demo':args.demo}
+
+
+def publish_prepared(day,args):
+    meta=prepared_metadata(day,args)
+    if not meta: return False
+    # Copia apenas os arquivos referenciados, preservando o preparado para
+    # nova tentativa se o deploy falhar. A playlist e a assinatura vao por ultimo.
+    names=segments((PREPARED/'live.m3u8').read_text(encoding='utf-8'))
+    with tempfile.TemporaryDirectory(prefix='.publicar_',dir=OUT.parent) as tmp:
+        stage=Path(tmp)
+        for name in [*names,'live.ts','live.m3u8',STATE]: shutil.copyfile(PREPARED/name,stage/name)
+        if datetime.now(TZ).date()!=day: raise RuntimeError('Data mudou durante a publicacao.')
+        for name in [*names,'live.ts','live.m3u8',STATE]: os.replace(stage/name,OUT/name)
+    log(f'Video de {day} ja preparado: publicando sem consultar fontes ou executar FFmpeg.')
+    return True
+
+
+def prepare_tomorrow(args):
+    today=datetime.now(TZ).date(); day=today+timedelta(days=1)
+    # A consulta regular anterior guarda a agenda mesmo sem gerar video.
+    games=demo_games() if args.demo else combined_agenda(read_agenda(),day)
+    PREPARED.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.preparar_',dir=PREPARED.parent) as tmp:
+        stage=Path(tmp)
+        paths,signature,_=collect(stage,args,day,games)
+        previous=prepared_metadata(day,args)
+        if not args.forcar_geracao and previous and previous['sha256']==signature:
+            log('Video de amanha ja preparado e sem mudancas.'); return False
+        names,duration=generate(find_ffmpeg(),stage,paths,args)
+        if datetime.now(TZ).date()!=today: raise RuntimeError('Virada durante a preparacao; usar agenda guardada.')
+        (stage/STATE).write_text(json.dumps({'sha256':signature,'telas':len(paths),'duration':duration,'date':str(day),'settings':video_settings(args)}),encoding='utf-8')
+        # Somente os arquivos finais entram no armazenamento persistente.
+        fresh=stage/'final'; fresh.mkdir()
+        for name in [*names,'live.ts','live.m3u8',STATE]: os.replace(stage/name,fresh/name)
+        backup=stage/'anterior'
+        if PREPARED.exists(): os.replace(PREPARED,backup)
+        try: os.replace(fresh,PREPARED)
+        except OSError:
+            if backup.exists(): os.replace(backup,PREPARED)
+            raise
+    log(f'Video de amanha ({day}) preparado: {duration}s. Ainda nao publicado.')
+    return True
 
 
 def create_music(path, seconds):
@@ -540,16 +680,22 @@ def generate(ffmpeg, stage, paths, args):
 
 def refresh(args):
     OUT.mkdir(parents=True,exist_ok=True)
+    day=datetime.now(TZ).date()
+    published=published_metadata() if args.gerar_uma_vez else None
+    if (args.gerar_uma_vez and not args.forcar_geracao and published is not None
+            and published.get('date')!=str(day) and publish_prepared(day,args)):
+        return True
     # Pasta temporaria no mesmo volume, mas fora do diretorio publico.
     with tempfile.TemporaryDirectory(prefix='.jogos_',dir=OUT.parent) as tmp:
         stage=Path(tmp)
-        paths, signature=collect(stage,args)
-        previous=published_signature() if args.gerar_uma_vez else local_signature()
+        paths, signature, day=collect(stage,args)
+        previous=read_signature(published) if args.gerar_uma_vez else local_signature()
         if not args.forcar_geracao and previous==signature:
             log('Programacao sem mudancas. Mantendo o video anterior; FFmpeg nao executado.')
             return False
         names,duration=generate(find_ffmpeg(),stage,paths,args)
-        (stage/STATE).write_text(json.dumps({'sha256':signature,'telas':len(paths),'duration':duration}),encoding='utf-8')
+        if datetime.now(TZ).date()!=day: raise RuntimeError('Data mudou durante a geracao; nova execucao necessaria.')
+        (stage/STATE).write_text(json.dumps({'sha256':signature,'telas':len(paths),'duration':duration,'date':day.isoformat()}),encoding='utf-8')
         for name in names: os.replace(stage/name,OUT/name)
         os.replace(stage/'live.ts',OUT/'live.ts')
         os.replace(stage/'live.m3u8',OUT/'live.m3u8')
@@ -582,7 +728,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V22: jogos selecionados por horario em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V25: jogos selecionados por horario em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -591,10 +737,16 @@ def main():
     ap.add_argument('--demo',action='store_true')
     ap.add_argument('--gerar-uma-vez',action='store_true')
     ap.add_argument('--forcar-geracao',action='store_true')
+    ap.add_argument('--preparar-amanha',action='store_true',help='Prepara o video de amanha sem publicar')
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V22 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | TRILHA ORIGINAL | SEM TOKEN')
+    log('JOGOS DO DIA V25 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | TRILHA ORIGINAL | SEM TOKEN')
+    if a.preparar_amanha:
+        try: prepare_tomorrow(a)
+        except (requests.RequestException,ValueError,OSError,RuntimeError,subprocess.SubprocessError) as e:
+            log(f'Falha ao preparar amanha: {type(e).__name__}: {e}'); return 1
+        return 0
     if a.gerar_uma_vez:
         try: report_change(refresh(a))
         except (requests.RequestException, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
