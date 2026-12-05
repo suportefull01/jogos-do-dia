@@ -1,4 +1,4 @@
-"""Jogos do Dia V25. Fontes: FutebolNaTV e 365Scores exclusivamente.
+"""Jogos do Dia V26. Fontes: FutebolNaTV e 365Scores exclusivamente.
 Python 3.10+, requests, pillow, beautifulsoup4, tzdata, FFmpeg.
 Use os dados e escudos apenas se tiver autorizacao para republica-los.
 Endpoints publicos observados na captura; nao sao uma API com SLA.
@@ -66,9 +66,37 @@ def key(s):
     s = unicodedata.normalize('NFKD', clean(s).casefold())
     return ' '.join(re.findall(r'[a-z0-9]+',''.join(c for c in s if not unicodedata.combining(c))))
 
-# Equivalencias especificas verificadas nas duas capturas; nao remove categorias
-# de base, feminino ou numeros, nem junta times por similaridade vaga.
-TEAM_ALIASES = {key(a):key(b) for a,b in [('Bayern de Munique','Bayern'),('AS Roma','Roma'),('West Ham United','West Ham'),('CS Maritimo','Maritimo'),('Palmeiras Junior','Palmeiras Sub-20'),('Atletico-MG Junior','Atletico-MG Sub-20')]}
+# Equivalencias de nomes, sem similaridade aproximada. Nao se descartam
+# cidade, numerais, United/City, categorias feminina ou de base.
+TEAM_ALIASES = {key(alias):key(canonical) for canonical, aliases in [
+    ('Bayern', ['Bayern de Munique','Bayern Munich','Bayern München','FC Bayern München','FC Bayern Munich']),
+    ('Barcelona', ['FC Barcelona','Barcelona FC','Futbol Club Barcelona']),
+    ('Celta Vigo', ['Celta de Vigo','RC Celta','RC Celta de Vigo','Real Club Celta de Vigo']),
+    ('Braga', ['SC Braga','Sporting Clube de Braga']),
+    ('Porto', ['FC Porto','Porto FC','Futebol Clube do Porto']),
+    ('Roma', ['AS Roma','A S Roma']),
+    ('West Ham', ['West Ham United','West Ham United FC']),
+    ('Maritimo', ['CS Maritimo','CS Marítimo']),
+    ('Palmeiras Sub-20', ['Palmeiras Junior','Palmeiras U20']),
+    ('Atletico-MG Sub-20', ['Atletico-MG Junior','Atletico-MG U20']),
+    ('Manchester United', ['Man United','Man Utd','Manchester Utd']),
+    ('Manchester City', ['Man City','Manchester City FC']),
+    ('PSG', ['Paris Saint-Germain','Paris Saint Germain','Paris SG']),
+    ('Inter de Milão', ['Inter Milan','Internazionale','FC Internazionale Milano']),
+    ('Sporting CP', ['Sporting Clube de Portugal','Sporting Lisbon','Sporting Lisboa']),
+    ('Athletic Bilbao', ['Athletic Club Bilbao','Athletic de Bilbao']),
+    ('Atletico-MG', ['Atlético Mineiro','Atletico Mineiro']),
+    ('Athletico-PR', ['Athletico Paranaense','Athletico Curitiba']),
+    ('Flamengo', ['CR Flamengo','Clube de Regatas do Flamengo']),
+    ('Corinthians', ['SC Corinthians Paulista','Sport Club Corinthians Paulista']),
+    ('Vasco da Gama', ['Vasco','CR Vasco da Gama']),
+    ('Internacional', ['SC Internacional','Sport Club Internacional']),
+] for alias in [canonical,*aliases]}
+# Siglas de natureza juridica apenas nas extremidades. Excecoes onde a
+# sigla distingue um clube real de outro (ex.: Barcelona do Equador).
+CLUB_AFFIXES = {'fc','sc','ac','cf','cd','club','clube','futebol clube','football club','futbol club','club de futbol','clube de futebol'}
+PROTECTED_TEAM_KEYS = {key(n) for n in ('Barcelona SC','SC Barcelona','FC United of Manchester','FC United','FC Porto','Porto FC')}
+GENERIC_TEAM_KEYS = {'united','city','sporting','athletic','atletico','real','racing','sport','club','clube','deportivo','nacional'}
 # Lista positiva: somente as competicoes selecionadas. Os aliases exatos
 # impedem que a segunda divisao seja confundida com a primeira.
 APPROVED_LEAGUES = {
@@ -117,7 +145,17 @@ STATE_KEYS = sorted({key(n) for n in STATE_NAMES},key=len,reverse=True)
 
 
 def team_key(s):
-    k=key(s); return TEAM_ALIASES.get(k,k)
+    k=key(s)
+    if k in TEAM_ALIASES: return TEAM_ALIASES[k]
+    if k in PROTECTED_TEAM_KEYS: return k
+    # Preserva sufixos de categoria (F, W, B, II, U20 etc.).
+    # Retira somente siglas/palavras completas de clube, nunca do meio.
+    original=k
+    for affix in sorted(CLUB_AFFIXES,key=lambda a:(-len(a),a)):
+        if k.startswith(affix+' '): k=k[len(affix)+1:]
+        if k.endswith(' '+affix): k=k[:-len(affix)-1]
+    if not k or k in GENERIC_TEAM_KEYS: return original
+    return TEAM_ALIASES.get(k,k)
 
 
 def league_name(s):
@@ -253,23 +291,52 @@ def get_source(name, day, tomorrow=False):
 
 
 def merge(*groups):
-    games=[]
+    # Cada grupo e uma fonte; a primeira tem prioridade de horario.
+    # Agrupa por mandante, visitante e campeonato normalizados. A data
+    # ja foi validada pela agenda, antes de entrar aqui.
+    buckets={}
     for rows in groups:
         for raw in rows:
             g={**raw,'channels':list(raw['channels']),'home_images':list(raw['home_images']),'away_images':list(raw['away_images'])}
-            candidates=[p for p in games if team_key(p['home'])==team_key(g['home']) and team_key(p['away'])==team_key(g['away']) and key(p['league'])==key(g['league'])]
-            # Se os horarios divergirem, so junta quando houver um unico candidato
-            # vindo da outra fonte; o horario da fonte principal tem prioridade.
-            exact=[p for p in candidates if p['time']==g['time']]
-            other=[p for p in candidates if g['source'] not in p['sources']]
-            p=exact[0] if len(exact)==1 else other[0] if len(other)==1 else None
-            if p is None:
-                g['sources']=[g.pop('source')]; games.append(g); continue
-            if p['time']!=g['time']: log(f'Horario divergente: {p["home"]} x {p["away"]}; mantendo {p["time"]} da primeira fonte.')
-            p['channels']=channels(p['channels']+g['channels'])
-            for side in ('home','away'):
-                p[side+'_images']=list(dict.fromkeys(p[side+'_images']+g[side+'_images']))
-            p['sources']=sorted(set(p['sources']+[g['source']]))
+            buckets.setdefault(match_identity(g),{}).setdefault(g['source'],[]).append(g)
+
+    def combine(p,g):
+        if p['time']!=g['time']:
+            log(f'Horario divergente: {p["home"]} x {p["away"]}; mantendo {p["time"]} da fonte prioritaria.')
+        log(f'Duplicado unido: {p["home"]} x {p["away"]} / {g["home"]} x {g["away"]} ({p["time"]}, {p["league"]}).')
+        p['channels']=channels(p['channels']+g['channels'])
+        for side in ('home','away'):
+            p[side+'_images']=list(dict.fromkeys(p[side+'_images']+g[side+'_images']))
+            # Prefere nome compacto somente se a equivalencia ja foi confirmada.
+            if len(g[side])<len(p[side]): p[side]=g[side]
+        p['sources']=list(dict.fromkeys(p['sources']+g['sources']))
+        return p
+
+    games=[]
+    for sources in buckets.values():
+        unique=[]
+        for source,rows in sources.items():
+            by_time={}
+            for g in rows:
+                g['sources']=[g.pop('source')]
+                if g['time'] in by_time: combine(by_time[g['time']],g)
+                else: by_time[g['time']]=g
+            unique.append(by_time)
+        # Se cada fonte tem exatamente um confronto nessa competicao e data,
+        # permite divergencia de horario (reagendamento), mantendo a prioridade.
+        if len(unique)>1 and all(len(x)==1 for x in unique):
+            p=next(iter(unique[0].values()))
+            for rows in unique[1:]: combine(p,next(iter(rows.values())))
+            games.append(p)
+        else:
+            # Se existe mais de um horario em alguma fonte, nao arrisca juntar
+            # partidas distintas: exige horario identico.
+            by_time={}
+            for rows in unique:
+                for hour,g in rows.items():
+                    if hour in by_time: combine(by_time[hour],g)
+                    else: by_time[hour]=g
+            games.extend(by_time.values())
     return sorted(games,key=lambda g:(g['time'],key(g['league']),key(g['home']),key(g['away'])))
 
 
@@ -309,10 +376,19 @@ def combined_agenda(cache, day, fresh=()):
         raise RuntimeError(f'Nenhuma programacao valida para {day}, nem guardada.')
     # Cancelamento explicito confirmado hoje vence uma previa antiga. Uma
     # previa cancelada nao vence uma partida reativada em resposta atual.
-    current_active={match_identity(g) for n in fresh if n in entries for g in entries[n]['games'] if not g.get('cancelled')}
-    cancelled={match_identity(g) for n in order if n in entries for g in entries[n]['games']
-               if g.get('cancelled') and (n in fresh or match_identity(g) not in current_active)}
-    games=merge(*[[g for g in rows if not g.get('cancelled') and match_identity(g) not in cancelled] for rows in groups])
+    # Protege confrontos distintos entre os mesmos times em horarios diferentes.
+    all_rows=[g for rows in groups for g in rows]
+    seen_times={}
+    for g in all_rows:
+        seen_times.setdefault((g['source'],match_identity(g)),set()).add(g['time'])
+    ambiguous={identity for (_,identity),hours in seen_times.items() if len(hours)>1}
+    def cancel_key(g):
+        identity=match_identity(g)
+        return (identity,g['time'] if identity in ambiguous else None)
+    current_active={cancel_key(g) for n in fresh if n in entries for g in entries[n]['games'] if not g.get('cancelled')}
+    cancelled={cancel_key(g) for n in order if n in entries for g in entries[n]['games']
+               if g.get('cancelled') and (n in fresh or cancel_key(g) not in current_active)}
+    games=merge(*[[g for g in rows if not g.get('cancelled') and cancel_key(g) not in cancelled] for rows in groups])
     if not games and len(groups)<2 and not any(groups):
         raise RuntimeError('Fonte restante vazia; publicacao anterior preservada.')
     if len(games)>300: raise ValueError('Mais de 300 jogos; verificacao necessaria.')
@@ -473,7 +549,7 @@ def collect(stage,args,day=None,games=None):
     urls=sorted({u for g in games for side in ('home','away') for u in g[side+'_images']})
     with ThreadPoolExecutor(max_workers=6) as pool: logos=dict(zip(urls,pool.map(get_logo,urls)))
     pages=pages_for(games); paths=[]; digest=hashlib.sha256()
-    digest.update(json.dumps({'schema':'v25-agenda-virada-1','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
+    digest.update(json.dumps({'schema':'v26-deduplicacao-1','day':str(day),'fps':FPS,'seconds':args.segundos,'segment':args.segmento,'demo':args.demo},sort_keys=True).encode())
     for i,page in enumerate(pages,1):
         im=render(day,page,i,len(pages),logos); digest.update(im.tobytes())
         p=stage/f'frame_{i:03d}.png'; im.save(p,compress_level=1); paths.append(p)
@@ -532,7 +608,7 @@ def prepared_metadata(day,args):
 
 
 def video_settings(args):
-    return {'schema':'v25','seconds':args.segundos,'segment':args.segmento,'fps':FPS,'demo':args.demo}
+    return {'schema':'v26','seconds':args.segundos,'segment':args.segmento,'fps':FPS,'demo':args.demo}
 
 
 def publish_prepared(day,args):
@@ -728,7 +804,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ap=argparse.ArgumentParser(description='Jogos do Dia V25: jogos selecionados por horario em HLS VOD e MPEG-TS')
+    ap=argparse.ArgumentParser(description='Jogos do Dia V26: jogos selecionados por horario em HLS VOD e MPEG-TS')
     ap.add_argument('--host',default='127.0.0.1')
     ap.add_argument('--porta',type=int,default=8095)
     ap.add_argument('--segundos',type=int,default=12)
@@ -741,7 +817,7 @@ def main():
     a=ap.parse_args()
     if min(a.segundos,a.atualizar,a.segmento)<1 or not 1<=a.porta<=65535:
         ap.error('Valores de tempo e porta invalidos.')
-    log('JOGOS DO DIA V25 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | TRILHA ORIGINAL | SEM TOKEN')
+    log('JOGOS DO DIA V26 | FUTEBOLNATV + 365SCORES | HLS VOD + MPEG-TS | TRILHA ORIGINAL | SEM TOKEN')
     if a.preparar_amanha:
         try: prepare_tomorrow(a)
         except (requests.RequestException,ValueError,OSError,RuntimeError,subprocess.SubprocessError) as e:
