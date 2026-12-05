@@ -6,8 +6,14 @@ on:
         description: Gerar novo video mesmo sem mudancas
         type: boolean
         default: false
+      preparar:
+        description: Preparar tambem o video de amanha agora
+        type: boolean
+        default: false
   schedule:
-    - cron: '17 * * * *'
+    - cron: '17 * * * *'  # consulta a cada hora
+    - cron: '30,47 2 * * *'  # 23:30 e 23:47 Brasilia (UTC-3)
+    - cron: '1,11,31 3 * * *'  # 00:01, 00:11 e 00:31 Brasilia
 permissions:
   contents: read
   pages: write
@@ -18,7 +24,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
     outputs:
       changed: ${{ steps.video.outputs.changed }}
     steps:
@@ -28,12 +38,34 @@ jobs:
           python-version: '3.12'
       - uses: actions/configure-pages@v5
         id: pages
+      - name: Restaurar agenda e video da branch dedicada
+        id: state
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/jogos-state-v25"
+          ref=refs/heads/jogosdodia-state-v25
+          mkdir -p "$state"
+          old=""
+          if remote=$(git ls-remote --exit-code origin "$ref"); then
+            old=$(printf '%s\n' "$remote" | awk '{print $1}')
+            git fetch --no-tags origin "$ref"
+            test "$(git rev-parse FETCH_HEAD)" = "$old"
+            git archive "$old" | tar -xf - -C "$state"
+          else
+            rc=$?
+            if [ "$rc" -ne 2 ]; then exit "$rc"; fi
+          fi
+          echo "JOGOS_STATE_DIR=$state" >> "$GITHUB_ENV"
+          echo "JOGOS_CACHE_FILE=$state/agenda.json" >> "$GITHUB_ENV"
+          echo "JOGOS_PREPARED_DIR=$state/prepared" >> "$GITHUB_ENV"
+          echo "JOGOS_STATE_OLD=$old" >> "$GITHUB_ENV"
       - name: Instalar dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
           python -m pip install pillow requests beautifulsoup4 tzdata
-      - name: Consultar duas fontes e gerar video se necessario
+      - name: Publicar video preparado ou consultar fontes e atualizar
         id: video
         env:
           HLS_OUTPUT_DIR: ${{ github.workspace }}/public
@@ -53,6 +85,41 @@ jobs:
         if: steps.video.outputs.changed == 'true'
         with:
           path: public
+      - name: Preparar video do dia seguinte antes da meia-noite
+        if: ${{ !cancelled() && steps.state.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          PREPARE_NOW: ${{ inputs.preparar }}
+        run: |
+          if [ "$(TZ=America/Sao_Paulo date +%H)" = "23" ] || [ "$PREPARE_NOW" = "true" ]; then
+            python jogosdodia.py --preparar-amanha --gerar-uma-vez
+          else
+            echo 'Preparacao automatica na faixa das 23h de Brasilia.'
+          fi
+      - name: Guardar estado permanente na branch dedicada
+        if: ${{ !cancelled() && steps.state.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref=refs/heads/jogosdodia-state-v25
+          old="$JOGOS_STATE_OLD"
+          state="$JOGOS_STATE_DIR"
+          # Esta branch guarda SOMENTE agenda.json e prepared/. A branch do codigo nunca e alterada.
+          test -f "$state/agenda.json" || { echo 'Nenhuma agenda disponivel para guardar.'; exit 0; }
+          export GIT_INDEX_FILE="$RUNNER_TEMP/jogos-state-index-v25"
+          rm -f "$GIT_INDEX_FILE"
+          git -C "$state" --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$state" add -- agenda.json
+          if [ -d "$state/prepared" ]; then
+            git -C "$state" --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$state" add -- prepared
+          fi
+          tree=$(git write-tree)
+          if [ -n "$old" ] && [ "$(git rev-parse "$old^{tree}")" = "$tree" ]; then
+            echo 'Estado guardado sem alteracoes.'
+            exit 0
+          fi
+          # Snapshot sem pais evita acumular historico de videos na branch de estado.
+          commit=$(printf '%s\n' 'Estado dos Jogos do Dia V25' | git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree")
+          git push --force-with-lease="$ref:$old" origin "$commit:$ref"
   deploy:
     needs: build
     if: needs.build.outputs.changed == 'true'
